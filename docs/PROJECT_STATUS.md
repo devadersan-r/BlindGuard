@@ -263,7 +263,7 @@ All 10 scenarios executed cleanly via `.venv\Scripts\python.exe -m vision.simula
 - Collect/record calibrated Indian roadside bus-stop footage featuring a stationary bus, crossing pedestrian, and overtaking motorcycle/scooter (required before claiming real-world blind-spot validation).
 - Prepare final pitch presentation slides and recorded demo video using `submission_assets/` and `docs/DEMO_GUIDE.md`.
 - Optional future enhancement: further Vite `manualChunks` split for `recharts` to bring the main chunk below `500 kB`.
-- Optional hardware/ESP32 alert integration (out of scope for software prototype).
+- Optional hardware/ESP32 alert integration (proposed future work — see [HARDWARE_DEPLOYMENT_PLAN.md](HARDWARE_DEPLOYMENT_PLAN.md)).
 
 ## Phase 3 Issues Encountered & Resolutions
 
