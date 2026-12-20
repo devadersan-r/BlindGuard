@@ -1,12 +1,13 @@
 # BlindGuard Backend & Computer Vision Dependencies (Python 3.11)
 # Verified on Windows 11 with NVIDIA GeForce RTX 3050 6GB Laptop GPU (Driver 591.66, CUDA 13.1).
 #
-# Step 1 — Install PyTorch with CUDA 13.0 support (run first):
-#   uv pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu130
-# (For CPU-only systems, install default torch/torchvision from PyPI instead.)
+# Step 1 - Install PyTorch first (choose ONE):
+#   GPU (CUDA 13.0): .venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+#   CPU-only:        .venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 #
-# Step 2 — Install remaining backend, CV, and testing packages:
-#   uv pip install -r backend/requirements.txt
+# Step 2 - Install remaining backend, CV, and testing packages:
+#   .venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+#   (Automated alternative: double-click Setup-BlindGuard.bat on Windows.)
 
 # Web API & Server
 fastapi==0.168.3

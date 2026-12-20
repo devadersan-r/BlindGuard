@@ -1,14 +1,17 @@
 <#
 .SYNOPSIS
-    Starts the complete BlindGuard stack (FastAPI backend + React frontend),
-    waits for health verification, avoids duplicate instances, and opens the browser.
+    Starts BlindGuard (FastAPI backend + React frontend), reads optional .env values,
+    checks for port conflicts, verifies health + CPU/GPU device, and opens the browser.
+    Pure ASCII script (safe for Windows PowerShell 5.1 without BOM).
 #>
 param(
-    [string]$BindHost = "127.0.0.1",
-    [int]$BackendPort = 8000,
-    [int]$FrontendPort = 5173,
+    [string]$BindHost = "",
+    [int]$BackendPort = 0,
+    [int]$FrontendPort = 0,
+    [string]$OpenPath = "/",
     [switch]$NoBrowser,
-    [switch]$UsePreview
+    [switch]$UsePreview,
+    [switch]$DemoMode
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,9 +19,38 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 $FrontendDir = Join-Path $ProjectRoot "frontend"
 $DataDir = Join-Path $ProjectRoot "data"
+$EnvFile = Join-Path $ProjectRoot ".env"
 $PidFile = Join-Path $DataDir ".blindguard_pids.json"
+
+# Parse optional .env values without overriding explicit CLI flags
+$envMap = @{}
+if (Test-Path -LiteralPath $EnvFile) {
+    foreach ($rawLine in Get-Content -LiteralPath $EnvFile) {
+        $line = $rawLine.Trim()
+        if ($line -eq "" -or $line.StartsWith("#")) { continue }
+        $idx = $line.IndexOf("=")
+        if ($idx -gt 0) {
+            $k = $line.Substring(0, $idx).Trim()
+            $v = $line.Substring($idx + 1).Trim()
+            $envMap[$k] = $v
+        }
+    }
+}
+
+if ($BindHost -eq "") {
+    $BindHost = if ($envMap.ContainsKey("BACKEND_HOST")) { $envMap["BACKEND_HOST"] } else { "127.0.0.1" }
+}
+if ($BackendPort -le 0) {
+    $BackendPort = if ($envMap.ContainsKey("BACKEND_PORT")) { [int]$envMap["BACKEND_PORT"] } else { 8000 }
+}
+$FrontendHost = if ($envMap.ContainsKey("FRONTEND_HOST")) { $envMap["FRONTEND_HOST"] } else { $BindHost }
+if ($FrontendPort -le 0) {
+    $FrontendPort = if ($envMap.ContainsKey("FRONTEND_PORT")) { [int]$envMap["FRONTEND_PORT"] } else { 5173 }
+}
+
 $BackendUrl = "http://${BindHost}:${BackendPort}"
-$FrontendUrl = "http://${BindHost}:${FrontendPort}"
+$FrontendUrl = "http://${FrontendHost}:${FrontendPort}"
+$TargetOpenUrl = "${FrontendUrl}${OpenPath}"
 
 function Test-PortListening([string]$TargetHost, [int]$Port) {
     $client = New-Object System.Net.Sockets.TcpClient
@@ -37,51 +69,77 @@ function Test-PortListening([string]$TargetHost, [int]$Port) {
     }
 }
 
-Write-Host "=== BlindGuard Local Launcher ===" -ForegroundColor Cyan
-Write-Host "Research prototype only - not a certified road safety system." -ForegroundColor DarkGray
+Write-Host "==============================================" -ForegroundColor Cyan
+if ($DemoMode) {
+    Write-Host "  BlindGuard - Simulation Demo Launcher" -ForegroundColor Yellow
+    Write-Host "  SIMULATED SCENARIO - NOT REAL-WORLD VALIDATION" -ForegroundColor DarkYellow
+} else {
+    Write-Host "  BlindGuard - Local Application Launcher" -ForegroundColor White
+    Write-Host "  Research prototype only (not safety-certified)" -ForegroundColor DarkGray
+}
+Write-Host "==============================================" -ForegroundColor Cyan
 
-# 1. Verify virtual environment & key dependencies
-if (-not (Test-Path $VenvPython)) {
-    Write-Error "Virtual environment not found at '$VenvPython'. Create .venv with Python 3.11 and install backend/requirements.txt first."
+# 1. Verify initial setup is complete
+if (-not (Test-Path -LiteralPath $VenvPython)) {
+    Write-Host "[ERROR] Initial setup is incomplete (.venv missing)." -ForegroundColor Red
+    Write-Host "        Double-click Setup-BlindGuard.bat first, then try again." -ForegroundColor Yellow
     exit 1
 }
 
-& $VenvPython -c "import fastapi, uvicorn, sqlalchemy, torch, cv2, ultralytics" 2>$null
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Required Python packages are missing in .venv. Run: .venv\Scripts\python.exe -m pip install -r backend\requirements.txt"
+$pkgCheck = & $VenvPython -c "import importlib.util as u; print(int(all(bool(u.find_spec(m)) for m in ('fastapi','uvicorn','sqlalchemy','cv2','numpy','scipy'))))" 2>$null
+if ($LASTEXITCODE -ne 0 -or $pkgCheck -ne "1") {
+    Write-Host "[ERROR] Required Python packages are missing inside .venv." -ForegroundColor Red
+    Write-Host "        Double-click Setup-BlindGuard.bat to complete setup." -ForegroundColor Yellow
     exit 1
 }
 
-if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
-    Write-Error "frontend/node_modules not found. Run 'npm install' inside frontend/ first."
+if (-not (Test-Path -LiteralPath (Join-Path $FrontendDir "node_modules"))) {
+    Write-Host "[ERROR] Frontend dependencies are missing (frontend/node_modules)." -ForegroundColor Red
+    Write-Host "        Double-click Setup-BlindGuard.bat to complete setup." -ForegroundColor Yellow
     exit 1
 }
 
-if (-not (Test-Path $DataDir)) {
-    New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+if (-not $DemoMode -and -not (Test-Path -LiteralPath (Join-Path $ProjectRoot "models\yolo11s.pt")) -and -not (Test-Path -LiteralPath (Join-Path $ProjectRoot "models\yolo11n.pt"))) {
+    Write-Host "[WARN] No YOLO11 weights found in models/. Video analysis requires weights." -ForegroundColor Yellow
+    Write-Host "       Simulation Lab works without weights. Run scripts/download_models.py to fetch weights." -ForegroundColor DarkGray
 }
 
-# Load existing PID record if present
+New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+
 $state = @{
     backend_pid = $null
     frontend_pid = $null
+    backend_host = $BindHost
     backend_port = $BackendPort
+    frontend_host = $FrontendHost
     frontend_port = $FrontendPort
     started_at = (Get-Date).ToUniversalTime().ToString("o")
 }
 
-# 2. Start Backend (skip duplicate if already healthy on target port)
-$backendAlreadyRunning = Test-PortListening -TargetHost $BindHost -Port $BackendPort
-if ($backendAlreadyRunning) {
-    Write-Host "[OK] Backend port $BackendPort is already in use - checking health (no duplicate started)." -ForegroundColor Yellow
+# 2. Start Backend or detect existing BlindGuard vs port conflict
+$backendListening = Test-PortListening -TargetHost $BindHost -Port $BackendPort
+if ($backendListening) {
+    try {
+        $existing = Invoke-RestMethod -Uri "${BackendUrl}/api/health" -TimeoutSec 2 -ErrorAction Stop
+        if ($existing.service -eq "BlindGuard") {
+            Write-Host "[OK] BlindGuard backend is already running on $BackendUrl (no duplicate started)." -ForegroundColor Yellow
+        } else {
+            Write-Host "[ERROR] Port $BackendPort is already used by another application." -ForegroundColor Red
+            Write-Host "        Stop that application or set BACKEND_PORT in .env (see docs/TROUBLESHOOTING.md)." -ForegroundColor Yellow
+            exit 1
+        }
+    } catch {
+        Write-Host "[ERROR] Port $BackendPort is already occupied by an unresponsive or unrelated process." -ForegroundColor Red
+        Write-Host "        Stop the conflicting process or change BACKEND_PORT in .env." -ForegroundColor Yellow
+        exit 1
+    }
 } else {
-    $backendLog = Join-Path $DataDir "backend_server.log"
     Write-Host "-> Starting FastAPI backend on $BackendUrl ..." -ForegroundColor Cyan
     $backendProc = Start-Process `
         -FilePath $VenvPython `
         -ArgumentList @("-m", "uvicorn", "backend.app.main:app", "--host", $BindHost, "--port", "$BackendPort") `
         -WorkingDirectory $ProjectRoot `
-        -RedirectStandardOutput $backendLog `
+        -RedirectStandardOutput (Join-Path $DataDir "backend_server.log") `
         -RedirectStandardError (Join-Path $DataDir "backend_server.err.log") `
         -PassThru `
         -WindowStyle Hidden
@@ -90,7 +148,7 @@ if ($backendAlreadyRunning) {
 
 # Wait for backend health endpoint
 $healthOk = $false
-for ($i = 0; $i -lt 45; $i++) {
+for ($i = 0; $i -lt 50; $i++) {
     try {
         $resp = Invoke-RestMethod -Uri "${BackendUrl}/api/health" -TimeoutSec 2 -ErrorAction Stop
         if ($resp.status -eq "ok") {
@@ -101,23 +159,48 @@ for ($i = 0; $i -lt 45; $i++) {
         Start-Sleep -Milliseconds 500
     }
 }
-
 if (-not $healthOk) {
-    Write-Error "BlindGuard backend failed health check at ${BackendUrl}/api/health. Inspect data/backend_server.log and data/backend_server.err.log."
+    Write-Host "[ERROR] Backend failed health check at ${BackendUrl}/api/health." -ForegroundColor Red
+    Write-Host "        Inspect data/backend_server.log and data/backend_server.err.log." -ForegroundColor Yellow
     exit 1
 }
-Write-Host "[OK] Backend healthy at $BackendUrl (Swagger UI: ${BackendUrl}/docs)" -ForegroundColor Green
 
-# 3. Start Frontend (skip duplicate if already listening)
-$frontendAlreadyRunning = Test-PortListening -TargetHost $BindHost -Port $FrontendPort
-if ($frontendAlreadyRunning) {
-    Write-Host "[OK] Frontend port $FrontendPort is already in use (no duplicate started)." -ForegroundColor Yellow
+# Query actual runtime device (CPU vs CUDA GPU)
+$deviceLabel = "unknown"
+try {
+    $sysInfo = Invoke-RestMethod -Uri "${BackendUrl}/api/system/info" -TimeoutSec 5 -ErrorAction Stop
+    if ($sysInfo.cuda_available -and $sysInfo.gpu_name) {
+        $deviceLabel = "$($sysInfo.selected_device) ($($sysInfo.gpu_name))"
+    } else {
+        $deviceLabel = "$($sysInfo.selected_device) (CPU fallback)"
+    }
+} catch {
+    $deviceLabel = "unavailable"
+}
+Write-Host "[OK] Backend healthy at $BackendUrl | Device: $deviceLabel" -ForegroundColor Green
+
+# 3. Start Frontend or reuse existing BlindGuard frontend
+$frontendListening = Test-PortListening -TargetHost $FrontendHost -Port $FrontendPort
+if ($frontendListening) {
+    try {
+        $html = (Invoke-WebRequest -Uri $FrontendUrl -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop).Content
+        if ($html -match "BlindGuard") {
+            Write-Host "[OK] BlindGuard frontend is already running on $FrontendUrl (no duplicate started)." -ForegroundColor Yellow
+        } else {
+            Write-Host "[ERROR] Port $FrontendPort is already used by another web server." -ForegroundColor Red
+            Write-Host "        Stop that server or set FRONTEND_PORT in .env." -ForegroundColor Yellow
+            exit 1
+        }
+    } catch {
+        Write-Host "[ERROR] Port $FrontendPort is already occupied by an unresponsive or unrelated process." -ForegroundColor Red
+        exit 1
+    }
 } else {
     $frontendMode = if ($UsePreview) { "preview" } else { "dev" }
     Write-Host "-> Starting React frontend ($frontendMode) on $FrontendUrl ..." -ForegroundColor Cyan
     $frontendProc = Start-Process `
         -FilePath "cmd.exe" `
-        -ArgumentList @("/c", "npm", "run", $frontendMode, "--", "--host", $BindHost, "--port", "$FrontendPort", "--strictPort") `
+        -ArgumentList @("/c", "npm", "run", $frontendMode, "--", "--host", $FrontendHost, "--port", "$FrontendPort", "--strictPort") `
         -WorkingDirectory $FrontendDir `
         -RedirectStandardOutput (Join-Path $DataDir "frontend_server.log") `
         -RedirectStandardError (Join-Path $DataDir "frontend_server.err.log") `
@@ -127,16 +210,22 @@ if ($frontendAlreadyRunning) {
 }
 
 $frontendOk = $false
-for ($i = 0; $i -lt 40; $i++) {
-    if (Test-PortListening -TargetHost $BindHost -Port $FrontendPort) {
+for ($i = 0; $i -lt 45; $i++) {
+    # Check HTTP readiness, not just open TCP socket
+    $httpReady = $false
+    try {
+        $resp = Invoke-WebRequest -Uri $FrontendUrl -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
+        $httpReady = ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 400)
+    } catch { }
+    if ($httpReady) {
         $frontendOk = $true
         break
     }
     Start-Sleep -Milliseconds 500
 }
-
 if (-not $frontendOk) {
-    Write-Error "BlindGuard frontend failed to start on ${FrontendUrl}. Inspect data/frontend_server.log and data/frontend_server.err.log."
+    Write-Host "[ERROR] Frontend failed to listen on $FrontendUrl." -ForegroundColor Red
+    Write-Host "        Inspect data/frontend_server.log and data/frontend_server.err.log." -ForegroundColor Yellow
     exit 1
 }
 
@@ -146,12 +235,13 @@ $state | ConvertTo-Json | Set-Content -Path $PidFile -Encoding UTF8
 Write-Host ""
 Write-Host "==============================================" -ForegroundColor Green
 Write-Host "  BlindGuard is running!" -ForegroundColor Green
-Write-Host "  Dashboard : $FrontendUrl" -ForegroundColor White
+Write-Host "  Dashboard : $TargetOpenUrl" -ForegroundColor White
 Write-Host "  Backend   : $BackendUrl" -ForegroundColor White
 Write-Host "  API Docs  : ${BackendUrl}/docs" -ForegroundColor White
-Write-Host "  Stop cmd  : .\scripts\stop-blindguard.ps1" -ForegroundColor DarkGray
+Write-Host "  Device    : $deviceLabel" -ForegroundColor White
+Write-Host "  Stop app  : Double-click Stop-BlindGuard.bat" -ForegroundColor DarkGray
 Write-Host "==============================================" -ForegroundColor Green
 
 if (-not $NoBrowser) {
-    Start-Process $FrontendUrl | Out-Null
+    Start-Process $TargetOpenUrl | Out-Null
 }

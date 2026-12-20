@@ -24,8 +24,8 @@ function Stop-TrackedPid([object]$TargetPid, [string]$Label) {
         Write-Host "[INFO] $Label (PID $pidInt) is already stopped." -ForegroundColor DarkGray
         return
     }
-    # Use taskkill /T so npm child vite process exits cleanly while scoped strictly to this PID tree
-    & taskkill.exe /PID $pidInt /T /F | Out-Null
+    # Kill process tree cleanly without hanging on inherited stdout pipes
+    Start-Process -FilePath "taskkill.exe" -ArgumentList @("/PID", "$pidInt", "/T", "/F") -NoNewWindow -Wait | Out-Null
     Write-Host "[STOPPED] $Label (PID $pidInt)." -ForegroundColor Green
 }
 
